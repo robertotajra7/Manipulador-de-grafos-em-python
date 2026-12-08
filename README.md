@@ -7,7 +7,9 @@ Biblioteca de grafos não direcionados em Python, desenvolvida incrementalmente 
 - `grafo.py`: biblioteca reutilizável, representações por lista e matriz de adjacência, estatísticas, leitura linha a linha e BFS.
 - `main.py`: programa que lê um grafo e gera os arquivos de estatísticas e da árvore BFS.
 - `experimentos.py`: compara tempo de BFS e memória residente das representações, registrando resultados em CSV.
-- `test_grafo.py`, `test_io.py` e `test_experimentos.py`: testes automatizados.
+- `fila_prioridade.py` (parte 2): estruturas de estimativas de distância (vetor e heap com decrease-key) atrás de uma interface comum.
+- `estudos_caso_dijkstra.py` e `estudo_colaboracao.py` (parte 2): estudos de caso com pesos.
+- `test_grafo.py`, `test_io.py`, `test_experimentos.py` e `test_dijkstra.py`: testes automatizados.
 - `grafos/exemplo.txt`: grafo pequeno para validação durante o desenvolvimento.
 - `relatorio_tecnico_final`: relatório completo dol trabalho.
 
@@ -86,3 +88,27 @@ Repita para `grafo_2.txt` até `grafo_6.txt`, alterando a entrada e o nome da
 saída. O CSV gerado contém uma linha por grafo e todas as respostas às perguntas
 sobre pais e distâncias. Os arquivos de grafos grandes devem permanecer fora do
 repositório Git para evitar sobrecarga.
+
+## Parte 2: grafos com pesos e caminhos mínimos
+
+Formato com pesos: cada aresta é `u v peso` (peso real qualquer, inclusive negativo).
+
+```python
+from grafo import Grafo
+g = Grafo.de_arquivo("grafo.txt", "lista", ponderado=True)   # ou Grafo(n, ponderado=True)
+distancias, pais = g.dijkstra(10, estrutura="heap")          # ou "vetor"
+distancia, caminho = g.caminho_minimo(10, 20)                # (None, None) se inalcançável
+```
+
+- Pesos ficam em estruturas paralelas às de adjacência (lista: `array('d')` por vértice; matriz: matriz de `array('d')`), então vizinhos, graus e BFS da parte 1 não mudam.
+- Arestas repetidas são fundidas ficando com o **menor** peso.
+- Com algum peso negativo, `dijkstra` levanta `NotImplementedError` ("A biblioteca ainda não implementa caminhos mínimos com pesos negativos."). Em grafo sem pesos cada aresta custa 1.
+- Há um único algoritmo de Dijkstra; `fila_prioridade.py` fornece `EstimativasVetor` (O(V²)) e `EstimativasHeap` (O((V+E) log V)).
+
+Estudos de caso (um grafo por execução):
+
+```bash
+python estudos_caso_dijkstra.py grafo_1.txt --k 100 --saida-dir resultados
+python estudo_colaboracao.py rede_colaboracao.txt rede_colaboracao_nomes.txt
+python -m unittest
+```

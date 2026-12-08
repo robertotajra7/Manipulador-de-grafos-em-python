@@ -8,10 +8,13 @@ dicionário com milhões de objetos em grafos grandes.
 from array import array
 from bisect import bisect_left
 from collections import deque
+from math import inf, isfinite
 from pathlib import Path
 import struct
 import sys
 from typing import Iterable
+
+from fila_prioridade import criar_estimativas
 
 
 class Grafo:
@@ -20,12 +23,22 @@ class Grafo:
     Os vértices são rotulados de 1 até ``numero_vertices``.
     ``representacao`` deve ser ``"lista"`` ou ``"matriz"``.
 
+    Parte 2: com ``ponderado=True`` cada aresta carrega um peso real (float).
+    Os pesos ficam em estruturas PARALELAS às de adjacência (``pesos[u][i]`` é o
+    peso da aresta ``u -- adjacencia[u][i]``; ``matriz_pesos[u][v]`` é o peso de
+    ``u -- v``). Assim, toda a parte 1 (vizinhos, graus, BFS) continua igual.
+    Arestas paralelas são fundidas mantendo o MENOR peso (para caminhos mínimos
+    só a mais barata importa).
+
     Nota: a matriz usa linhas ``bytearray`` (um byte por posição), em vez de
     listas de referências Python. Continua sendo uma matriz de adjacência, mas
     economiza bastante memória. Uma matriz quadrada ainda exige O(V²) bytes.
     """
 
-    def __init__(self, numero_vertices: int, representacao: str = "lista") -> None:
+    def __init__(
+        self, numero_vertices: int, representacao: str = "lista",
+        ponderado: bool = False,
+    ) -> None:
         if not isinstance(numero_vertices, int) or isinstance(numero_vertices, bool):
             raise TypeError("O número de vértices deve ser um inteiro.")
         if numero_vertices < 1:
@@ -33,16 +46,26 @@ class Grafo:
         if representacao not in ("lista", "matriz"):
             raise ValueError('A representação deve ser "lista" ou "matriz".')
 
+        if not isinstance(ponderado, bool):
+            raise TypeError("O parâmetro 'ponderado' deve ser booleano.")
+
         self.numero_vertices = numero_vertices
         self.representacao = representacao
+        self.ponderado = ponderado
+        # Dijkstra só vale sem pesos negativos; o flag é atualizado a cada aresta.
+        self.tem_peso_negativo = False
+        self.pesos: list[array] | None = None
+        self.matriz_pesos: list[array] | None = None
 
         if representacao == "lista":
             self.adjacencia: list[list[int]] | None = [
                 [] for _ in range(numero_vertices + 1)
             ]
             self.matriz_adjacencia: list[bytearray] | None = None
+            if ponderado:
+                self.pesos = [array("d") for _ in range(numero_vertices + 1)]
         else:
-            estimativa = self.estimar_memoria_matriz_bytes(numero_vertices)
+            estimativa = self.estimar_memoria_matriz_bytes(numero_vertices, ponderado)
             disponivel = self.memoria_disponivel_bytes()
             # Limite absoluto evita tentar alocações enormes mesmo em máquinas
             # com muita RAM. Também preservamos pelo menos metade da memória
@@ -67,10 +90,20 @@ class Grafo:
             linhas = numero_vertices + 1  # posição zero fica sem uso
             self.adjacencia = None
             self.matriz_adjacencia = [bytearray(linhas) for _ in range(linhas)]
+            if ponderado:
+                # 8 bytes por célula; a existência da aresta continua na matriz
+                # de bytes, então 0.0 aqui não é confundido com "sem aresta".
+                self.matriz_pesos = [
+                    array("d", bytes(8 * linhas)) for _ in range(linhas)
+                ]
 
     @staticmethod
-    def estimar_memoria_matriz_bytes(numero_vertices: int) -> int:
+    def estimar_memoria_matriz_bytes(
+        numero_vertices: int, ponderado: bool = False
+    ) -> int:
         """Estima os bytes da matriz de bytearrays, incluindo overhead das linhas.
+
+        Com ``ponderado=True`` soma também a matriz de pesos (8 bytes por célula).
 
         A estimativa não inclui o interpretador, as estruturas auxiliares, nem
         a memória necessária para executar outros algoritmos.
@@ -83,10 +116,15 @@ class Grafo:
         ponteiro = struct.calcsize("P")
         overhead_lista = sys.getsizeof([])
         overhead_bytearray = sys.getsizeof(bytearray())
-        return (
+        total = (
             overhead_lista + linhas * ponteiro
             + linhas * (overhead_bytearray + linhas)
         )
+        if ponderado:
+            overhead_array = sys.getsizeof(array("d"))
+            total += overhead_lista + linhas * ponteiro
+            total += linhas * (overhead_array + 8 * linhas)
+        return total
 
     @staticmethod
     def memoria_disponivel_bytes() -> int | None:
@@ -103,7 +141,8 @@ class Grafo:
 
     @classmethod
     def de_arquivo(
-        cls, caminho: str | Path, representacao: str = "lista"
+        cls, caminho: str | Path, representacao: str = "lista",
+        ponderado: bool = False,
     ) -> "Grafo":
         """Lê o grafo linha a linha para evitar manter o arquivo inteiro na RAM.
 
@@ -111,6 +150,9 @@ class Grafo:
         útil restante contém dois inteiros que representam uma aresta. Linhas
         em branco e linhas iniciadas por ``#`` são ignoradas. Arestas repetidas
         são eliminadas e laços são contabilizados corretamente.
+
+        Com ``ponderado=True`` cada aresta tem uma terceira coluna: o peso real
+        (``u v peso``). Arestas repetidas ficam com o menor peso.
         """
         caminho = Path(caminho)
         grafo: Grafo | None = None
@@ -134,11 +176,17 @@ class Grafo:
                             raise ValueError(
                                 f"Linha {numero_linha}: número de vértices inválido."
                             ) from erro
-                        grafo = cls(numero_vertices, representacao=representacao)
+                        grafo = cls(numero_vertices, representacao=representacao, ponderado=ponderado)
                         continue
 
                     partes = conteudo.split()
-                    if len(partes) != 2:
+                    if ponderado:
+                        if len(partes) != 3:
+                            raise ValueError(
+                                f"Linha {numero_linha}: cada aresta deve conter dois "
+                                "vértices e um peso (u v peso)."
+                            )
+                    elif len(partes) != 2:
                         raise ValueError(
                             f"Linha {numero_linha}: cada aresta deve conter exatamente dois vértices."
                         )
@@ -148,6 +196,20 @@ class Grafo:
                         raise ValueError(
                             f"Linha {numero_linha}: os vértices da aresta devem ser inteiros."
                         ) from erro
+                    peso = 1.0
+                    if ponderado:
+                        try:
+                            peso = float(partes[2])
+                        except ValueError as erro:
+                            raise ValueError(
+                                f"Linha {numero_linha}: o peso da aresta deve ser um número real."
+                            ) from erro
+                        if not isfinite(peso):
+                            raise ValueError(
+                                f"Linha {numero_linha}: o peso da aresta deve ser finito."
+                            )
+                        if peso < 0:
+                            grafo.tem_peso_negativo = True
 
                     if not (1 <= u <= grafo.numero_vertices):
                         raise ValueError(
@@ -164,8 +226,14 @@ class Grafo:
                         # Inserção O(1) amortizado. Ordenação e remoção de
                         # duplicatas são feitas uma única vez após a leitura.
                         grafo.adjacencia[u].append(v)
+                        if ponderado:
+                            grafo.pesos[u].append(peso)
                         if u != v:
                             grafo.adjacencia[v].append(u)
+                            if ponderado:
+                                grafo.pesos[v].append(peso)
+                    elif ponderado:
+                        grafo._inserir_na_matriz(u, v, peso)
                     else:
                         grafo.matriz_adjacencia[u][v] = 1
                         grafo.matriz_adjacencia[v][u] = 1
@@ -177,7 +245,9 @@ class Grafo:
         if grafo is None:
             raise ValueError("O arquivo de entrada está vazio.")
 
-        if representacao == "lista":
+        if representacao == "lista" and ponderado:
+            grafo._ordenar_e_fundir_paralelas()
+        elif representacao == "lista":
             # Classifica e deduplica in-place, sem criar uma segunda lista do
             # mesmo tamanho (importante para arquivos com dezenas de milhões
             # de arestas).
@@ -195,6 +265,49 @@ class Grafo:
 
         return grafo
 
+    def _ordenar_e_fundir_paralelas(self) -> None:
+        """Ordena cada lista de vizinhos mantendo os pesos alinhados.
+
+        Arestas repetidas viram uma só, com o menor peso. Só é chamado depois
+        da leitura do arquivo (lista ponderada).
+        """
+        for vertice in range(1, self.numero_vertices + 1):
+            vizinhos = self.adjacencia[vertice]
+            pesos = self.pesos[vertice]
+            if len(vizinhos) < 2:
+                continue
+            # Ordena os ÍNDICES pelo vizinho; os pesos acompanham pelo índice.
+            ordem = sorted(range(len(vizinhos)), key=vizinhos.__getitem__)
+            novos_vizinhos: list[int] = []
+            novos_pesos = array("d")
+            for i in ordem:
+                if novos_vizinhos and novos_vizinhos[-1] == vizinhos[i]:
+                    if pesos[i] < novos_pesos[-1]:       # duplicata: fica a menor
+                        novos_pesos[-1] = pesos[i]
+                else:
+                    novos_vizinhos.append(vizinhos[i])
+                    novos_pesos.append(pesos[i])
+            self.adjacencia[vertice] = novos_vizinhos
+            self.pesos[vertice] = novos_pesos
+
+    def _inserir_na_matriz(self, u: int, v: int, peso: float) -> None:
+        """Grava a aresta (u, v) e o peso na matriz, mantendo o menor peso."""
+        existe = self.matriz_adjacencia[u][v]
+        if not existe or peso < self.matriz_pesos[u][v]:
+            self.matriz_pesos[u][v] = peso
+            self.matriz_pesos[v][u] = peso
+        self.matriz_adjacencia[u][v] = 1
+        self.matriz_adjacencia[v][u] = 1
+
+    @staticmethod
+    def _validar_peso(peso: float) -> float:
+        if isinstance(peso, bool) or not isinstance(peso, (int, float)):
+            raise TypeError("O peso da aresta deve ser um número real.")
+        peso = float(peso)
+        if not isfinite(peso):
+            raise ValueError("O peso da aresta deve ser finito.")
+        return peso
+
     def _validar_vertice(self, vertice: int) -> None:
         if not isinstance(vertice, int) or isinstance(vertice, bool):
             raise TypeError("O rótulo do vértice deve ser um inteiro.")
@@ -204,25 +317,75 @@ class Grafo:
                 f"{self.numero_vertices}."
             )
 
-    def adicionar_aresta(self, u: int, v: int) -> None:
-        """Adiciona uma aresta não direcionada, sem duplicar a mesma conexão."""
+    def adicionar_aresta(self, u: int, v: int, peso: float | None = None) -> None:
+        """Adiciona uma aresta não direcionada, sem duplicar a mesma conexão.
+
+        Em grafo ponderado o ``peso`` é obrigatório; em grafo sem pesos, proibido.
+        Se a aresta já existe, o peso fica sendo o menor entre o antigo e o novo.
+        """
         self._validar_vertice(u)
         self._validar_vertice(v)
+        if self.ponderado:
+            if peso is None:
+                raise ValueError("Grafo ponderado: informe o peso da aresta.")
+            peso = self._validar_peso(peso)
+            if peso < 0:
+                self.tem_peso_negativo = True
+        elif peso is not None:
+            raise ValueError("Grafo sem pesos: crie-o com ponderado=True para usar pesos.")
 
         if self.representacao == "lista":
-            vizinhos_u = self.adjacencia[u]
-            posicao_v = bisect_left(vizinhos_u, v)
-            if posicao_v >= len(vizinhos_u) or vizinhos_u[posicao_v] != v:
-                vizinhos_u.insert(posicao_v, v)
-
+            self._inserir_na_lista(u, v, peso)
             if u != v:
-                vizinhos_v = self.adjacencia[v]
-                posicao_u = bisect_left(vizinhos_v, u)
-                if posicao_u >= len(vizinhos_v) or vizinhos_v[posicao_u] != u:
-                    vizinhos_v.insert(posicao_u, u)
+                self._inserir_na_lista(v, u, peso)
+        elif self.ponderado:
+            self._inserir_na_matriz(u, v, peso)
         else:
             self.matriz_adjacencia[u][v] = 1
             self.matriz_adjacencia[v][u] = 1
+
+    def _inserir_na_lista(self, de: int, para: int, peso: float | None) -> None:
+        """Insere ``para`` na lista ordenada de ``de`` (e o peso, se ponderado)."""
+        vizinhos = self.adjacencia[de]
+        posicao = bisect_left(vizinhos, para)
+        if posicao < len(vizinhos) and vizinhos[posicao] == para:
+            if self.ponderado and peso < self.pesos[de][posicao]:
+                self.pesos[de][posicao] = peso
+        else:
+            vizinhos.insert(posicao, para)
+            if self.ponderado:
+                self.pesos[de].insert(posicao, peso)
+
+    def peso(self, u: int, v: int) -> float | None:
+        """Peso da aresta u--v, ou None se ela não existe (1.0 em grafo sem pesos)."""
+        self._validar_vertice(u)
+        self._validar_vertice(v)
+        if self.representacao == "lista":
+            vizinhos = self.adjacencia[u]
+            posicao = bisect_left(vizinhos, v)
+            if posicao == len(vizinhos) or vizinhos[posicao] != v:
+                return None
+            return self.pesos[u][posicao] if self.ponderado else 1.0
+        if not self.matriz_adjacencia[u][v]:
+            return None
+        return self.matriz_pesos[u][v] if self.ponderado else 1.0
+
+    def _iter_arestas(self, vertice: int) -> Iterable[tuple[int, float]]:
+        """Itera pares (vizinho, peso) sem copiar listas (1.0 se não ponderado)."""
+        if self.representacao == "lista":
+            if self.ponderado:
+                return zip(self.adjacencia[vertice], self.pesos[vertice])
+            return ((vizinho, 1.0) for vizinho in self.adjacencia[vertice])
+        if self.ponderado:
+            linha = self.matriz_pesos[vertice]
+            return ((vizinho, linha[vizinho])
+                    for vizinho in self._iterar_vizinhos_matriz(vertice))
+        return ((vizinho, 1.0) for vizinho in self._iterar_vizinhos_matriz(vertice))
+
+    def vizinhos_com_pesos(self, vertice: int) -> list[tuple[int, float]]:
+        """Lista de (vizinho, peso) em ordem crescente de vizinho."""
+        self._validar_vertice(vertice)
+        return list(self._iter_arestas(vertice))
 
     def _iterar_vizinhos_matriz(self, vertice: int) -> Iterable[int]:
         """Itera apenas sobre células verdadeiras usando busca em C do bytearray."""
@@ -353,3 +516,68 @@ class Grafo:
         _, niveis = self.busca_em_largura_compacta(origem)
         nivel = niveis[destino]
         return None if nivel == -1 else int(nivel)
+
+    # ------------------------------------------------------------------
+    # Parte 2: distância e caminho mínimo (Dijkstra)
+    # ------------------------------------------------------------------
+
+    def dijkstra(self, origem: int, estrutura: str = "heap") -> tuple[array, array]:
+        """Distâncias mínimas de ``origem`` a todos os vértices (Dijkstra).
+
+        ``estrutura`` escolhe COMO as estimativas são guardadas e como o mínimo
+        é extraído: ``"heap"`` (heap com decrease-key, O((V+E) log V)) ou
+        ``"vetor"`` (varredura linear, O(V²+E)). O algoritmo é o mesmo.
+
+        Devolve ``(distancias, pais)``, indexados pelo rótulo do vértice:
+        ``distancias[v]`` é ``inf`` se ``v`` é inalcançável; ``pais`` é a árvore
+        de caminhos mínimos (pai da origem e de inalcançáveis = -1).
+
+        Com algum peso negativo levanta ``NotImplementedError``. Em grafo sem
+        pesos, cada aresta custa 1.0.
+        """
+        self._validar_vertice(origem)
+        if self.tem_peso_negativo:
+            raise NotImplementedError(
+                "A biblioteca ainda não implementa caminhos mínimos com pesos negativos."
+            )
+        tamanho = self.numero_vertices + 1
+        distancias = array("d", [inf]) * tamanho
+        pais = array("q", [-1]) * tamanho
+        estimativas = criar_estimativas(estrutura, tamanho)
+
+        distancias[origem] = 0.0
+        estimativas.atualizar(origem, 0.0)
+
+        while True:
+            extraido = estimativas.extrair_minimo()
+            if extraido is None:               # nada mais alcançável
+                break
+            atual, distancia_atual = extraido
+            for vizinho, peso in self._iter_arestas(atual):
+                nova = distancia_atual + peso
+                if nova < distancias[vizinho]:  # relaxamento da aresta
+                    distancias[vizinho] = nova
+                    pais[vizinho] = atual
+                    estimativas.atualizar(vizinho, nova)
+        return distancias, pais
+
+    @staticmethod
+    def reconstruir_caminho(pais: array, origem: int, destino: int) -> list[int] | None:
+        """Caminho origem -> destino seguindo os pais; None se inalcançável."""
+        if destino != origem and pais[destino] == -1:
+            return None
+        caminho = [destino]
+        while caminho[-1] != origem:
+            caminho.append(pais[caminho[-1]])
+        caminho.reverse()
+        return caminho
+
+    def caminho_minimo(
+        self, origem: int, destino: int, estrutura: str = "heap"
+    ) -> tuple[float | None, list[int] | None]:
+        """Devolve ``(distancia, caminho)`` de origem a destino, ou ``(None, None)``."""
+        self._validar_vertice(destino)
+        distancias, pais = self.dijkstra(origem, estrutura)
+        if distancias[destino] == inf:
+            return None, None
+        return distancias[destino], self.reconstruir_caminho(pais, origem, destino)

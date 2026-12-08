@@ -581,3 +581,57 @@ class Grafo:
         if distancias[destino] == inf:
             return None, None
         return distancias[destino], self.reconstruir_caminho(pais, origem, destino)
+
+    # ------------------------------------------------------------------
+    # Parte 3: coloração de vértices
+    # ------------------------------------------------------------------
+
+    def eh_2_colorivel(self) -> bool:
+        """Diz se o grafo é 2-colorível, em tempo O(V + E).
+
+        Um grafo é 2-colorível se, e somente se, é bipartido (e isso acontece
+        se, e somente se, não tem ciclo de comprimento ímpar). Então basta uma
+        BFS por componente conexa tentando colorir com duas cores: cada vizinho
+        recebe a cor oposta à do vértice atual; se alguma aresta liga dois
+        vértices de mesma cor, existe ciclo ímpar e a resposta é falso.
+        Laços (u--u) tornam o grafo não 2-colorível, e isso é detectado pela
+        mesma regra. Os pesos, se houver, são ignorados.
+        """
+        cores = array("b", [-1]) * (self.numero_vertices + 1)   # -1 = sem cor
+        for inicio in range(1, self.numero_vertices + 1):
+            if cores[inicio] != -1:
+                continue                                         # componente já visitada
+            cores[inicio] = 0
+            fila = deque([inicio])
+            while fila:
+                atual = fila.popleft()
+                oposta = 1 - cores[atual]
+                for vizinho in self._iter_vizinhos(atual):
+                    if cores[vizinho] == -1:
+                        cores[vizinho] = oposta
+                        fila.append(vizinho)
+                    elif cores[vizinho] != oposta:               # mesma cor: ciclo ímpar
+                        return False
+        return True
+
+    def menor_cor_disponivel(self, vertice: int, coloracao: dict[int, int]) -> int:
+        """Menor cor que ``vertice`` pode receber, dada uma coloração parcial.
+
+        ``coloracao`` mapeia vértice -> cor (inteiro >= 1). Vértice ausente do
+        dicionário, ou com valor 0, ainda não foi colorido. Devolve a menor
+        cor (>= 1) que nenhum vizinho colorido usa: o passo do algoritmo guloso.
+
+        Custo: percorre os vizinhos uma vez para marcar as cores usadas e,
+        depois, testa as cores 1, 2, 3, ... até achar uma livre, o que é
+        linear no número de cores em uso (no máximo grau(v) + 1 testes).
+        """
+        self._validar_vertice(vertice)
+        usadas: set[int] = set()
+        for vizinho in self._iter_vizinhos(vertice):
+            cor = coloracao.get(vizinho, 0)
+            if cor > 0:
+                usadas.add(cor)
+        cor = 1
+        while cor in usadas:
+            cor += 1
+        return cor
